@@ -107,12 +107,19 @@
       </select>
       <button class="btn btn-primary" id="genBtn" onclick="createKey()">+ Generate</button>
     </div>
+    <div style="margin-top:14px;">
+      <input id="licenseSalt" type="password" autocomplete="off"
+        placeholder="License hash salt — same as GitHub JG_LICENSE_HASH_SALT" style="margin:0;">
+      <div style="font-size:11px;color:#64748b;margin-top:6px;">
+        Salt stays only in this browser session. Save each generated 8-digit key securely; a SHA-256 hash cannot be reversed.
+      </div>
+    </div>
   </div>
 
   <div class="glass table-card">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
       <h3 style="font-size:16px;">All Generated Keys</h3>
-      <input type="text" id="searchBox" placeholder="Search key or name..." oninput="renderTable()" style="max-width:250px; margin:0;">
+      <input type="text" id="searchBox" placeholder="Search key (with salt), hash or customer..." oninput="renderTable()" style="max-width:250px; margin:0;">
     </div>
     <table>
       <thead>
@@ -132,162 +139,383 @@
 </div>
 
 <script>
-  // ================= CONFIGURATION =================
+  // Firebase client configuration. The Firebase Web API key is public app config,
+  // not an admin secret. Never put a password or signing key in this file.
   const DB_URL = "https://apk-license-default-rtdb.asia-southeast1.firebasedatabase.app";
-  const API_KEY = "AIzaSyD-69LFraxgGjyvTcuvCOKUmyJuXtsbBZc";
-  // =================================================
+  const API_KEY = "AIzaSyD-69LFraxgGjyvTcuvCOKUmyJuXtsbBZc"; // from your original admin.html (public Firebase client configuration)
+  const PROJECT_ID = "apk-license";
+  const ADMIN_UID = "QFhyikjUbYZ3eL3I1QQh0CHYfJR2";
+  // Required ONLY before Firebase App Check enforcement on RTDB:
+  // Register a Firebase WEB app and reCAPTCHA Enterprise/Fraud Defense score-based key for this admin site's HTTPS domain.
+  const WEB_APP_ID = "1:147990234609:web:8793da71487776f7517050"; // Firebase Console > Project settings > Web app > App ID
+  const RECAPTCHA_ENTERPRISE_SITE_KEY = ""; // public Google Cloud Fraud Defense Website score-based site key
 
   let idToken = "";
+  let refreshToken = "";
+  let tokenExpiresAt = 0;
   let allKeys = [];
+  const knownPlainKeys = new Map(); // hash -> 8-digit key, in memory only
+  let renderSequence = 0;
+  let appCheckPromise = null;
+
+  function getSalt() {
+    const value = document.getElementById("licenseSalt").value.trim();
+    if (!/^[A-Za-z0-9_-]{24,128}$/.test(value)) {
+      throw new Error("Paste the exact 24–128 character JG_LICENSE_HASH_SALT used in the Android build.");
+    }
+    return value;
+  }
+
+  async function hashLicenseKey(eightDigitKey, SECRET_SALT) {
+    if (!/^[0-9]{8}$/.test(eightDigitKey)) throw new Error("Enter exactly 8 digits.");
+    if (!/^[A-Za-z0-9_-]{24,128}$/.test(SECRET_SALT)) throw new Error("Invalid license hash salt.");
+    if (!globalThis.crypto || !crypto.subtle) {
+      throw new Error("SHA-256 requires HTTPS or localhost. Open the admin panel from a secure site.");
+    }
+    const bytes = new TextEncoder().encode(eightDigitKey + SECRET_SALT);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function secureEightDigitKey() {
+    if (!crypto || !crypto.getRandomValues) throw new Error("Secure random generator is unavailable.");
+    const range = 90000000;
+    const limit = Math.floor(4294967296 / range) * range;
+    const bytes = new Uint32Array(1);
+    do { crypto.getRandomValues(bytes); } while (bytes[0] >= limit);
+    return String(10000000 + (bytes[0] % range));
+  }
+
+  async function currentIdToken() {
+    if (!idToken) throw new Error("Admin session expired. Login again.");
+    if (Date.now() < tokenExpiresAt - 60000) return idToken;
+    if (!refreshToken) throw new Error("Admin token expired. Login again.");
+    const body = new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken });
+    const response = await fetch("https://securetoken.googleapis.com/v1/token?key=" + encodeURIComponent(API_KEY), {
+      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body
+    });
+    if (!response.ok) throw new Error("Admin session expired. Login again.");
+    const data = await response.json();
+    idToken = data.id_token;
+    refreshToken = data.refresh_token || refreshToken;
+    tokenExpiresAt = Date.now() + Number(data.expires_in || 3600) * 1000;
+    return idToken;
+  }
+
+  async function webAppCheckToken() {
+    if (!WEB_APP_ID || !RECAPTCHA_ENTERPRISE_SITE_KEY) return "";
+    if (!appCheckPromise) {
+      appCheckPromise = (async () => {
+        const { initializeApp } = await import("https://www.gstatic.com/firebasejs/13.3.0/firebase-app.js");
+        const { initializeAppCheck, ReCaptchaEnterpriseProvider, getToken } =
+          await import("https://www.gstatic.com/firebasejs/13.3.0/firebase-app-check.js");
+        const app = initializeApp(
+          { apiKey: API_KEY, projectId: PROJECT_ID, appId: WEB_APP_ID },
+          "jg-admin-app-check"
+        );
+        const appCheck = initializeAppCheck(app, {
+          provider: new ReCaptchaEnterpriseProvider(RECAPTCHA_ENTERPRISE_SITE_KEY),
+          isTokenAutoRefreshEnabled: true
+        });
+        return async () => (await getToken(appCheck, false)).token;
+      })();
+    }
+    const getFreshToken = await appCheckPromise;
+    return await getFreshToken();
+  }
+
+  async function dbRequest(method, collection, nodeKey, body, extras) {
+    const token = await currentIdToken();
+    const path = "/" + collection + (nodeKey ? "/" + encodeURIComponent(nodeKey) : "");
+    const url = DB_URL + path + ".json?auth=" + encodeURIComponent(token);
+    const headers = { Accept: "application/json" };
+    const appCheckToken = await webAppCheckToken();
+    if (appCheckToken) headers["X-Firebase-AppCheck"] = appCheckToken;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (extras && extras.createOnly) headers["If-Match"] = "null_etag";
+    const response = await fetch(url, { method, headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store"
+    });
+    const responseText = await response.text();
+    if (!response.ok) {
+      const err = new Error("Firebase " + collection + " HTTP " + response.status +
+        (response.status === 401 || response.status === 403 ?
+          ". Check Rules, admin authorization and Web App Check configuration." : "."));
+      err.status = response.status;
+      throw err;
+    }
+    return responseText ? JSON.parse(responseText) : null;
+  }
 
   async function doLogin() {
-    const email = document.getElementById('uEmail').value.trim();
-    const password = document.getElementById('uPass').value.trim();
-    const msg = document.getElementById('loginMsg');
-    const btn = document.getElementById('loginBtn');
-
-    if (!email || !password) {
-      msg.innerText = "Email aur Password dono dalein!";
-      return;
-    }
-
-    btn.innerText = "Verifying...";
+    const email = document.getElementById("uEmail").value.trim();
+    const password = document.getElementById("uPass").value;
+    const msg = document.getElementById("loginMsg");
+    const btn = document.getElementById("loginBtn");
+    if (!email || !password) { msg.textContent = "Email aur Password dono dalein!"; return; }
+    btn.textContent = "Verifying...";
     btn.disabled = true;
-    msg.innerText = "";
-
+    msg.textContent = "";
     try {
-      const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${API_KEY}`, {
+      const response = await fetch("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" +
+        encodeURIComponent(API_KEY), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email, password, returnSecureToken: true })
       });
-      const data = await res.json();
-
-      if (data.idToken) {
-        idToken = data.idToken;
-        document.getElementById('loginBox').style.display = 'none';
-        document.getElementById('dashboard').style.display = 'block';
-        loadKeys();
-      } else {
-        msg.innerText = "Galat Email ya Password!";
+      const result = await response.json();
+      if (!response.ok || !result.idToken || result.localId !== ADMIN_UID) {
+        throw new Error("Admin Firebase UID / email / password is not authorized.");
       }
-    } catch (err) {
-      msg.innerText = "Network error! Internet check karein.";
+      idToken = result.idToken;
+      refreshToken = result.refreshToken;
+      tokenExpiresAt = Date.now() + Number(result.expiresIn || 3600) * 1000;
+      await loadKeys(true);
+      document.getElementById("loginBox").style.display = "none";
+      document.getElementById("dashboard").style.display = "block";
+    } catch (error) {
+      idToken = ""; refreshToken = ""; tokenExpiresAt = 0;
+      msg.textContent = error.message || "Login failed. Check internet and Firebase settings.";
     } finally {
-      btn.innerText = "Secure Login";
+      btn.textContent = "Secure Login";
       btn.disabled = false;
     }
   }
 
-  async function loadKeys() {
+  async function loadKeys(fromLogin = false) {
     try {
-      const res = await fetch(`${DB_URL}/keys.json?auth=${idToken}`);
-      if (res.status === 401) {
-        alert("Session expire ho gaya hai, dobara login karein.");
-        location.reload();
-        return;
+      const [hashed, old] = await Promise.allSettled([
+        dbRequest("GET", "licenses"),
+        dbRequest("GET", "keys")
+      ]);
+      if (hashed.status === "rejected" && old.status === "rejected") {
+        throw new Error("Neither /licenses nor /keys is readable by this admin. " +
+          (hashed.reason && hashed.reason.message || ""));
       }
-      const data = await res.json();
-      allKeys = [];
-      if (data) {
-        Object.keys(data).forEach(k => {
-          allKeys.push({ key: k, ...data[k] });
-        });
-        allKeys.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      const merged = [];
+      if (hashed.status === "fulfilled" && hashed.value) {
+        for (const [hash, record] of Object.entries(hashed.value)) {
+          if (!/^[a-f0-9]{64}$/.test(hash) || !record || typeof record !== "object") continue;
+          merged.push({ nodeKey: hash, collection: "licenses", ...record });
+        }
       }
-      document.getElementById('stTotal').innerText = allKeys.length;
-      document.getElementById('stActive').innerText = allKeys.filter(x => x.status === 'ACTIVE').length;
-      document.getElementById('stHold').innerText = allKeys.filter(x => x.status !== 'ACTIVE').length;
-      renderTable();
-    } catch (err) {
-      alert("Database load error! Firebase Rules check karein.");
+      if (old.status === "fulfilled" && old.value) {
+        for (const [key, record] of Object.entries(old.value)) {
+          if (!/^[0-9]{8}$/.test(key) || !record || typeof record !== "object") continue;
+          merged.push({ nodeKey: key, collection: "keys", ...record });
+        }
+      }
+      allKeys = merged.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      document.getElementById("stTotal").textContent = allKeys.length;
+      document.getElementById("stActive").textContent =
+        allKeys.filter(x => x.status === "ACTIVE" && !(x.type === "ONE_TIME" && x.claimed)).length;
+      document.getElementById("stHold").textContent =
+        allKeys.filter(x => x.status !== "ACTIVE" || (x.type === "ONE_TIME" && x.claimed)).length;
+      await renderTable();
+      if (!fromLogin && hashed.status === "rejected") {
+        console.warn("New hashed licenses are not readable until migration rules are published.");
+      }
+    } catch (error) {
+      if (fromLogin) throw error;
+      alert(error.message);
     }
   }
 
-  function renderTable() {
-    const q = document.getElementById('searchBox').value.toLowerCase();
-    const tbody = document.getElementById('keyTable');
-    tbody.innerHTML = "";
-    allKeys.filter(x => x.key.includes(q) || (x.customer || "").toLowerCase().includes(q)).forEach(item => {
-      const badgeClass = item.status === 'ACTIVE' ? 'b-active' : (item.status === 'HOLD' ? 'b-hold' : 'b-used');
-      const toggleText = item.status === 'ACTIVE' ? 'Hold' : 'Activate';
-      const toggleClass = item.status === 'ACTIVE' ? 'btn-hold' : 'btn-active';
-      tbody.innerHTML += `
-        <tr>
-          <td><span class="key-code">${item.key}</span> <button class="btn btn-sm btn-copy" onclick="copyText('${item.key}')">Copy</button></td>
-          <td>${item.customer || '-'}</td>
-          <td>${item.type === 'ONE_TIME' ? 'One-Time' : 'Device Lock'}</td>
-          <td><span class="badge ${badgeClass}">${item.status}</span></td>
-          <td style="font-size:11px; color:#64748b;">${item.deviceId || 'Not Linked'}</td>
-          <td>${item.expiry || 'Lifetime'}</td>
-          <td>
-            <button class="btn btn-sm ${toggleClass}" onclick="toggleStatus('${item.key}', '${item.status}')">${toggleText}</button>
-            <button class="btn btn-sm btn-reset" onclick="resetDev('${item.key}')">Reset Device</button>
-            <button class="btn btn-sm btn-del" onclick="delKey('${item.key}')">Delete</button>
-          </td>
-        </tr>`;
-    });
+  function textCell(row, value, css) {
+    const td = document.createElement("td");
+    if (css) td.style.cssText = css;
+    td.textContent = String(value == null ? "" : value);
+    row.appendChild(td);
+    return td;
+  }
+  function actionButton(parent, label, css, cb) {
+    const b = document.createElement("button");
+    b.className = "btn btn-sm " + css;
+    b.textContent = label;
+    b.addEventListener("click", cb);
+    parent.appendChild(b);
+    return b;
+  }
+
+  async function renderTable() {
+    const callNo = ++renderSequence;
+    const query = document.getElementById("searchBox").value.toLowerCase().trim();
+    let matchHash = "";
+    if (/^[0-9]{8}$/.test(query)) {
+      try { matchHash = await hashLicenseKey(query, getSalt()); }
+      catch (_) { /* Search still works by customer or legacy key. */ }
+    }
+    if (callNo !== renderSequence) return;
+    const tbody = document.getElementById("keyTable");
+    tbody.replaceChildren();
+    for (const item of allKeys) {
+      const isLegacy = item.collection === "keys";
+      const shownKey = isLegacy ? item.nodeKey : knownPlainKeys.get(item.nodeKey);
+      const display = shownKey || "HASH " + item.nodeKey.substring(0, 10) + "…";
+      if (query && !(
+        (item.customer || "").toLowerCase().includes(query) ||
+        item.nodeKey.includes(query) || (shownKey || "").includes(query) ||
+        (matchHash && matchHash === item.nodeKey)
+      )) continue;
+
+      const row = document.createElement("tr");
+      const keyCell = textCell(row, display + (isLegacy ? " (LEGACY)" : ""), "color:#4338ca;font-weight:bold");
+      const copy = actionButton(keyCell, "Copy", "btn-copy", () => {
+        const known = isLegacy ? item.nodeKey : knownPlainKeys.get(item.nodeKey);
+        if (!known) {
+          alert("Hash se original 8-digit key recover nahi ho sakti. Customer ki original key search karein.");
+          return;
+        }
+        copyText(known);
+      });
+      if (!shownKey) copy.title = "Original number is not stored in Firebase";
+      textCell(row, item.customer || "-");
+      textCell(row, item.type === "ONE_TIME" ? "One-Time" : "Device Lock");
+      const shownStatus = item.type === "ONE_TIME" && item.claimed ? "USED" : (item.status || "");
+      const statusCell = textCell(row, shownStatus);
+      const badge = document.createElement("span");
+      badge.className = "badge " + (shownStatus === "ACTIVE" ? "b-active" : shownStatus === "HOLD" ? "b-hold" : "b-used");
+      badge.textContent = shownStatus;
+      statusCell.replaceChildren(badge);
+      textCell(row, item.deviceId || "Not Linked", "font-size:11px;color:#64748b");
+      textCell(row, item.expiry || "Not specified");
+      const actions = textCell(row, "");
+      actionButton(actions, item.status === "ACTIVE" ? "Hold" : "Activate",
+        item.status === "ACTIVE" ? "btn-hold" : "btn-active", () => toggleStatus(item));
+      actionButton(actions, "Reset Device", "btn-reset", () => resetDev(item));
+      actionButton(actions, "Delete", "btn-del", () => delKey(item));
+      tbody.appendChild(row);
+    }
   }
 
   async function createKey() {
-    const name = document.getElementById('custName').value.trim();
-    const days = parseInt(document.getElementById('validDays').value || "30", 10);
-    const type = document.getElementById('keyType').value;
-    if (!name) return alert("Customer ka naam dalein");
-
-    const key = String(Math.floor(10000000 + Math.random() * 90000000));
-    const expiryDate = new Date();
-    expiryDate.setDate(expiryDate.getDate() + days);
-    const expStr = expiryDate.toISOString().split('T')[0];
-
-    const btn = document.getElementById('genBtn');
-    btn.innerText = "Saving..."; btn.disabled = true;
-
-    await fetch(`${DB_URL}/keys/${key}.json?auth=${idToken}`, {
-      method: "PUT",
-      body: JSON.stringify({
-        customer: name,
-        status: "ACTIVE",
-        type: type,
-        deviceId: "",
-        expiry: expStr,
-        createdAt: Date.now()
-      })
-    });
-
-    btn.innerText = "+ Generate"; btn.disabled = false;
-    document.getElementById('custName').value = "";
-    alert("New 8-Digit Key Created: " + key);
-    loadKeys();
+    const name = document.getElementById("custName").value.trim();
+    const days = Number(document.getElementById("validDays").value);
+    const type = document.getElementById("keyType").value;
+    const btn = document.getElementById("genBtn");
+    if (!name || name.length > 120) return alert("Customer ka naam dalein (max 120 chars).");
+    if (!Number.isInteger(days) || days < 1 || days > 36500)
+      return alert("Valid days 1 se 36500 tak enter karein.");
+    if (type !== "DEVICE_LOCK" && type !== "ONE_TIME") return alert("Invalid license type.");
+    let salt;
+    try { salt = getSalt(); } catch (error) { alert(error.message); return; }
+    const expires = new Date();
+    expires.setUTCDate(expires.getUTCDate() + days);
+    const expiry = expires.toISOString().split("T")[0];
+    const plan = days === 30 ? "30 Days" : days === 365 ? "1 Year" : days + " Days";
+    btn.textContent = "Saving..."; btn.disabled = true;
+    try {
+      let key = "", hash = "", created = false;
+      for (let attempts = 0; attempts < 8; attempts++) {
+        key = secureEightDigitKey();
+        hash = await hashLicenseKey(key, salt);
+        try {
+          await dbRequest("PUT", "licenses", hash, {
+            customer: name, status: "ACTIVE", type, plan, expiry,
+            createdAt: Date.now(), claimed: false, uid: "", deviceId: ""
+          }, { createOnly: true });
+          created = true;
+          break;
+        } catch (error) {
+          if (error.status === 412) continue; // collision; do not overwrite an existing record
+          throw error;
+        }
+      }
+      if (!created) throw new Error("Could not produce a unique license key.");
+      knownPlainKeys.set(hash, key);
+      document.getElementById("custName").value = "";
+      // Numeric key is never saved in database or browser storage.
+      window.prompt("New 8-digit license generated. COPY it and save securely; the hash cannot reveal it later.", key);
+      await loadKeys();
+    } catch (error) {
+      alert("Key generate failed: " + error.message +
+        "\nIf Firebase Rules still restrict /licenses, publish migration-stage rules first.");
+    } finally {
+      btn.textContent = "+ Generate"; btn.disabled = false;
+    }
   }
 
-  async function toggleStatus(key, current) {
-    const next = current === "ACTIVE" ? "HOLD" : "ACTIVE";
-    await fetch(`${DB_URL}/keys/${key}.json?auth=${idToken}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status: next })
-    });
-    loadKeys();
+  async function migrateLegacyKeys() {
+    let salt;
+    try { salt = getSalt(); }
+    catch (error) { alert(error.message); return; }
+    const old = allKeys.filter(item => item.collection === "keys");
+    const eligible = old.filter(item =>
+      /^[0-9]{8}$/.test(item.nodeKey) &&
+      !item.deviceId &&
+      (item.status === "ACTIVE" || item.status === "HOLD") &&
+      (item.type === "DEVICE_LOCK" || item.type === "ONE_TIME") &&
+      /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(item.expiry || "") &&
+      typeof item.customer === "string"
+    );
+    if (eligible.length === 0) {
+      alert("No unclaimed legacy keys eligible. Already bound devices need customer reissue / rebind.");
+      return;
+    }
+    const confirmed = confirm(
+      "Copy " + eligible.length + " eligible old keys into hashed /licenses? " +
+      "Original /keys records are NOT deleted. Claimed or USED keys are skipped. " +
+      "Only do this after Firebase migration-stage rules are published."
+    );
+    if (!confirmed) return;
+    let copied = 0, alreadyExists = 0, failed = 0;
+    for (const item of eligible) {
+      try {
+        const hash = await hashLicenseKey(item.nodeKey, salt);
+        await dbRequest("PUT", "licenses", hash, {
+          customer: item.customer,
+          status: item.status,
+          type: item.type,
+          plan: typeof item.plan === "string" ? item.plan : "Legacy",
+          expiry: item.expiry,
+          createdAt: Number.isFinite(Number(item.createdAt)) ? Number(item.createdAt) : Date.now(),
+          claimed: false,
+          uid: "",
+          deviceId: ""
+        }, { createOnly: true });
+        knownPlainKeys.set(hash, item.nodeKey);
+        copied++;
+      } catch (error) {
+        if (error.status === 412) alreadyExists++;
+        else { failed++; console.warn("Failed to copy one legacy record:", error.message); }
+      }
+    }
+    await loadKeys();
+    alert("Migration copy completed. Copied: " + copied +
+      "; already existing: " + alreadyExists + "; failed: " + failed +
+      ". No old records were deleted. Bound/USED keys need manual customer handling.");
   }
 
-  async function resetDev(key) {
-    if (!confirm("Is key ka Device Lock hatana hai?")) return;
-    await fetch(`${DB_URL}/keys/${key}.json?auth=${idToken}`, {
-      method: "PATCH",
-      body: JSON.stringify({ deviceId: "" })
-    });
-    loadKeys();
+  async function toggleStatus(item) {
+    try {
+      await dbRequest("PATCH", item.collection, item.nodeKey,
+        { status: item.status === "ACTIVE" ? "HOLD" : "ACTIVE" });
+      await loadKeys();
+    } catch (error) { alert("Update failed: " + error.message); }
   }
 
-  async function delKey(key) {
-    if (!confirm("Is key ko permanently delete karna hai?")) return;
-    await fetch(`${DB_URL}/keys/${key}.json?auth=${idToken}`, { method: "DELETE" });
-    loadKeys();
+  async function resetDev(item) {
+    if (!confirm("Is key ka device/account binding hatana hai? Ye license dobara claim ho sakega.")) return;
+    try {
+      await dbRequest("PATCH", item.collection, item.nodeKey,
+        item.collection === "licenses" ? { deviceId: "", claimed: false, uid: "" } : { deviceId: "" });
+      await loadKeys();
+    } catch (error) { alert("Reset failed: " + error.message); }
   }
 
-  function copyText(txt) {
-    navigator.clipboard.writeText(txt);
-    alert("Copied: " + txt);
+  async function delKey(item) {
+    if (!confirm("Is key ko permanently delete karna hai? Isse existing customer ka login band ho sakta hai.")) return;
+    try {
+      await dbRequest("DELETE", item.collection, item.nodeKey);
+      knownPlainKeys.delete(item.nodeKey);
+      await loadKeys();
+    } catch (error) { alert("Delete failed: " + error.message); }
+  }
+
+  async function copyText(value) {
+    try { await navigator.clipboard.writeText(value); alert("Copied: " + value); }
+    catch (_) { window.prompt("Copy license key:", value); }
   }
 </script>
 </body>
